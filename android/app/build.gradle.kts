@@ -26,7 +26,7 @@ android {
 
 dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
-    implementation("info.guardianproject:tor-android:0.4.8.21.1")
+    implementation("info.guardianproject:tor-android:0.4.8.18")
     implementation("androidx.media3:media3-transformer:1.6.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.6.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.6.1")
