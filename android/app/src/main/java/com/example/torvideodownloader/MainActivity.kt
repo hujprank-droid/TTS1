@@ -107,7 +107,9 @@ class MainActivity : Activity() {
     private var torService: TorService? = null
     private var pendingTorNavigation: String? = null
     private var pendingRestoredState: Bundle? = null
-    private val mainThreadExecutor = Executor { command -> runOnUiThread(command) }
+    private val mainThreadExecutor = Executor { command: Runnable ->
+        runOnUiThread(command)
+    }
     private val playbackPollRunnable = Runnable { pollPlaybackQueue() }
     private val playbackObserverKey =
         "__ttsPlaybackObserver_${UUID.randomUUID().toString().replace("-", "")}"
