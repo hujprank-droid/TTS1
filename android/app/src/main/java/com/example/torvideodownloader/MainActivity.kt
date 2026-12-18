@@ -299,6 +299,9 @@ class MainActivity : Activity() {
         )
 
         webView = WebView(this).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
