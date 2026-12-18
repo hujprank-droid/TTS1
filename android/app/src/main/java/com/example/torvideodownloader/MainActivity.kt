@@ -631,7 +631,7 @@ class MainActivity : Activity() {
             torStatus.text = "This Android WebView does not support Tor proxy routing."
             return
         }
-        val socksPort = torService?.socksPort ?: 0
+        val socksPort = torService?.getSocksPort() ?: 0
         if (!torBootstrapped || socksPort !in 1..65535) {
             torStatus.text = "Tor: bootstrapping. Browser traffic is waiting for Tor."
             return
@@ -1110,7 +1110,7 @@ class MainActivity : Activity() {
     private fun requestDownload(item: PendingDownload) {
         val uri = Uri.parse(item.url)
         val routeThroughTor = torModeEnabled || isOnionHost(uri.host)
-        val socksPort = if (routeThroughTor) torService?.socksPort else null
+        val socksPort = if (routeThroughTor) torService?.getSocksPort() else null
         if (routeThroughTor && (
                 !torBootstrapped || socksPort == null || socksPort !in 1..65535
             )
@@ -1143,7 +1143,7 @@ class MainActivity : Activity() {
     private fun enqueueDownload(item: PendingDownload) {
         val uri = Uri.parse(item.url)
         val routeThroughTor = torModeEnabled || isOnionHost(uri.host)
-        val socksPort = if (routeThroughTor) torService?.socksPort else null
+        val socksPort = if (routeThroughTor) torService?.getSocksPort() else null
         val request = MediaDownloadManager.Request(
             url = item.url,
             title = item.title,
