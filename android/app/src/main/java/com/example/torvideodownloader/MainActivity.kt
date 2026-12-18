@@ -3,10 +3,13 @@ package com.example.torvideodownloader
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -15,7 +18,7 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
+import android.os.IBinder
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -23,7 +26,6 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
-import android.webkit.MimeTypeMap
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -32,17 +34,32 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.*
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONException
+import org.torproject.jni.TorService
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.Executor
 
 class MainActivity : Activity() {
     private data class PendingDownload(
         val url: String,
-        val filename: String,
         val mimeType: String?,
-        val title: String
+        val title: String,
+        val pageUrl: String?,
+        val userAgent: String
+    )
+
+    private data class DownloadRowView(
+        val row: LinearLayout,
+        val details: TextView,
+        val progress: ProgressBar,
+        val cancel: Button,
+        var finished: Boolean = false
     )
 
     private lateinit var urlInput: EditText
@@ -55,8 +72,17 @@ class MainActivity : Activity() {
     private lateinit var forwardButton: Button
     private lateinit var reloadButton: Button
     private lateinit var thirdPartyCookieToggle: Switch
+    private lateinit var torModeSwitch: Switch
+    private lateinit var torStatus: TextView
+    private lateinit var downloadToggle: Button
+    private lateinit var downloadSummary: TextView
+    private lateinit var downloadScroll: ScrollView
+    private lateinit var downloadRows: LinearLayout
+    private lateinit var downloadManager: MediaDownloadManager
     private val sources = linkedSetOf<String>()
     private val sourceMimeTypes = mutableMapOf<String, String>()
+    private val downloadRowViews = linkedMapOf<String, DownloadRowView>()
+    private val automaticDownloadUrls = linkedSetOf<String>()
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var previousSystemUiVisibility = 0
@@ -70,6 +96,73 @@ class MainActivity : Activity() {
     private var pendingDownload: PendingDownload? = null
     private val confirmedInsecureOrigins = mutableSetOf<String>()
     private var allowThirdPartyCookies = false
+    private var torModeEnabled = false
+    private var torProxyApplied = false
+    private var torProxyConfiguring = false
+    private var torProxyRequestId = 0L
+    private var torBootstrapped = false
+    private var torServiceBound = false
+    private var torStatusReceiverRegistered = false
+    private var suppressTorSwitchListener = false
+    private var torService: TorService? = null
+    private var pendingTorNavigation: String? = null
+    private var pendingRestoredState: Bundle? = null
+    private val mainThreadExecutor = Executor { command -> runOnUiThread(command) }
+    private val playbackPollRunnable = Runnable { pollPlaybackQueue() }
+    private val playbackObserverKey =
+        "__ttsPlaybackObserver_${UUID.randomUUID().toString().replace("-", "")}"
+
+    private val torStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.getStringExtra(TorService.EXTRA_SERVICE_PACKAGE_NAME) != packageName) {
+                return
+            }
+            when (intent.action) {
+                TorService.ACTION_STATUS -> when (intent.getStringExtra(TorService.EXTRA_STATUS)) {
+                    TorService.STATUS_STARTING -> {
+                        torBootstrapped = false
+                        torStatus.text = "Tor: bootstrapping…"
+                    }
+                    TorService.STATUS_ON -> {
+                        torBootstrapped = true
+                        torStatus.text = "Tor: connected."
+                        if (torModeEnabled) applyTorProxy()
+                    }
+                    TorService.STATUS_STOPPING, TorService.STATUS_OFF -> {
+                        torBootstrapped = false
+                        torStatus.text = "Tor: disconnected."
+                    }
+                }
+                TorService.ACTION_ERROR -> {
+                    torBootstrapped = false
+                    val reason = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    torStatus.text = if (reason.isNullOrBlank()) {
+                        "Tor failed to start."
+                    } else {
+                        "Tor failed to start: $reason"
+                    }
+                }
+            }
+        }
+    }
+
+    private val torServiceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            torService = (binder as? TorService.LocalBinder)?.service
+            if (torService == null) {
+                torStatus.text = "Tor service connection failed."
+                return
+            }
+            if (!torBootstrapped) torStatus.text = "Tor: bootstrapping…"
+            if (torModeEnabled && torBootstrapped) applyTorProxy()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            torService = null
+            torBootstrapped = false
+            torStatus.text = "Tor service disconnected."
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -77,6 +170,7 @@ class MainActivity : Activity() {
         window.navigationBarColor = Color.rgb(17, 17, 24)
         allowThirdPartyCookies =
             getPreferences(MODE_PRIVATE).getBoolean(THIRD_PARTY_COOKIES_KEY, false)
+        torModeEnabled = getPreferences(MODE_PRIVATE).getBoolean(TOR_MODE_KEY, false)
 
         contentRoot = FrameLayout(this)
         mainContent = LinearLayout(this).apply {
@@ -99,15 +193,11 @@ class MainActivity : Activity() {
         }
         backButton = Button(this).apply {
             text = "Back"
-            setOnClickListener {
-                if (webView.canGoBack()) webView.goBack()
-            }
+            setOnClickListener { navigateHistory(-1) }
         }
         forwardButton = Button(this).apply {
             text = "Forward"
-            setOnClickListener {
-                if (webView.canGoForward()) webView.goForward()
-            }
+            setOnClickListener { navigateHistory(1) }
         }
         reloadButton = Button(this).apply {
             text = "Reload"
@@ -119,6 +209,16 @@ class MainActivity : Activity() {
         navigation.addView(forwardButton)
         navigation.addView(reloadButton)
         mainContent.addView(navigation)
+        torModeSwitch = Switch(this).apply {
+            text = "Route browser through Tor"
+            isChecked = torModeEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                if (!suppressTorSwitchListener) setTorModeEnabled(isChecked)
+            }
+        }
+        mainContent.addView(torModeSwitch)
+        torStatus = makeText("Tor: starting…", 13f)
+        mainContent.addView(torStatus)
         thirdPartyCookieToggle = Switch(this).apply {
             text = "Allow third-party cookies"
             isChecked = allowThirdPartyCookies
@@ -171,6 +271,30 @@ class MainActivity : Activity() {
         })
         status = makeText("Ready.", 13f)
         mainContent.addView(status)
+        downloadToggle = Button(this).apply {
+            text = "Downloads"
+            setOnClickListener {
+                downloadScroll.visibility =
+                    if (downloadScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        }
+        mainContent.addView(downloadToggle)
+        downloadSummary = makeText("No downloads yet.", 12f)
+        mainContent.addView(downloadSummary)
+        downloadRows = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        downloadScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            addView(downloadRows)
+        }
+        mainContent.addView(
+            downloadScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(110)
+            )
+        )
 
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
@@ -219,6 +343,7 @@ class MainActivity : Activity() {
             }
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    webView.removeCallbacks(playbackPollRunnable)
                     pageLoadError = null
                     resetMediaForNavigation(url)
                     url?.let { urlInput.setText(it) }
@@ -228,6 +353,10 @@ class MainActivity : Activity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     if (url != null && url != webView.url) return
+                    if (url == "about:blank") {
+                        updateNavigationButtons()
+                        return
+                    }
                     url?.let {
                         currentMainFrameUrl = it
                         urlInput.setText(it)
@@ -235,6 +364,7 @@ class MainActivity : Activity() {
                     updateNavigationButtons()
                     val loadError = pageLoadError
                     if (loadError == null) {
+                        installPlaybackMonitor()
                         status.text = "Page loaded. Inspecting media…"
                         inspectPage()
                     } else {
@@ -272,6 +402,18 @@ class MainActivity : Activity() {
                     val uri = request.url
                     val scheme = uri.scheme?.lowercase(Locale.ROOT)
                     if (scheme == "http" || scheme == "https") {
+                        if (isOnionHost(uri.host) && !torModeEnabled) {
+                            val target = if (request.isForMainFrame) uri.toString()
+                            else webView.url
+                            setTorModeEnabled(true, target)
+                            return true
+                        }
+                        if (torModeEnabled && !torProxyApplied) {
+                            pendingTorNavigation = if (request.isForMainFrame) uri.toString()
+                            else webView.url
+                            torStatus.text = "Tor is connecting. Waiting to load this page safely…"
+                            return true
+                        }
                         if (scheme == "http" && !isInsecureOriginConfirmed(uri)) {
                             if (request.isForMainFrame) {
                                 confirmInsecureNavigation(uri.toString()) {
@@ -352,8 +494,49 @@ class MainActivity : Activity() {
             )
         )
         setContentView(contentRoot)
+        downloadManager = MediaDownloadManager(
+            applicationContext,
+            mainThreadExecutor,
+            ::updateDownloadUi
+        )
+        pendingDownload = savedInstanceState?.let(::restorePendingDownload)
 
-        val restoredState = savedInstanceState?.let { webView.restoreState(it) }
+        if (torModeEnabled) {
+            pendingRestoredState = savedInstanceState
+            pendingTorNavigation = savedInstanceState?.getString(PENDING_TOR_NAVIGATION_KEY)
+            torStatus.text = "Tor: bootstrapping…"
+        } else {
+            restoreWebViewState(savedInstanceState)
+        }
+        registerTorStatusReceiver()
+        try {
+            torServiceBound = bindService(
+                Intent(this, TorService::class.java),
+                torServiceConnection,
+                Context.BIND_AUTO_CREATE
+            )
+            if (!torServiceBound) torStatus.text = "Tor service could not be started."
+        } catch (error: SecurityException) {
+            torStatus.text = "Android prevented Tor from starting: ${error.message}"
+        }
+    }
+
+    private fun registerTorStatusReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(TorService.ACTION_STATUS)
+            addAction(TorService.ACTION_ERROR)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(torStatusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(torStatusReceiver, filter)
+        }
+        torStatusReceiverRegistered = true
+    }
+
+    private fun restoreWebViewState(state: Bundle?) {
+        val restoredState = state?.let { webView.restoreState(it) }
         if (restoredState != null) {
             webView.url?.let {
                 currentMainFrameUrl = it
@@ -361,9 +544,170 @@ class MainActivity : Activity() {
             }
             status.text = "Restored webpage."
             updateNavigationButtons()
-            webView.post { inspectPage() }
+            webView.post {
+                installPlaybackMonitor()
+                inspectPage()
+            }
         } else {
             updateNavigationButtons()
+        }
+    }
+
+    private fun setTorModeEnabled(enabled: Boolean, requestedUrl: String? = null) {
+        val currentUrl = webView.url?.takeIf { it != "about:blank" }
+        val queuedUrl = pendingTorNavigation
+        if (!enabled && isOnionUrl(currentUrl)) {
+            setTorSwitchChecked(true)
+            torStatus.text = "Tor mode stays on while an .onion page is open."
+            return
+        }
+
+        if (enabled == torModeEnabled && enabled && torProxyApplied) {
+            requestedUrl?.let(::navigateTo)
+            return
+        }
+
+        torProxyRequestId += 1
+        val requestId = torProxyRequestId
+        if (enabled) {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                pendingTorNavigation = null
+                setTorSwitchChecked(false)
+                torStatus.text = "This Android WebView does not support Tor proxy routing."
+                return
+            }
+            pendingTorNavigation = requestedUrl ?: currentUrl
+            pendingRestoredState = null
+            torModeEnabled = true
+            getPreferences(MODE_PRIVATE).edit().putBoolean(TOR_MODE_KEY, true).apply()
+            setTorSwitchChecked(true)
+            webView.pauseTimers()
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            updateNavigationButtons()
+            if (torBootstrapped) {
+                applyTorProxy(requestId)
+            } else {
+                torStatus.text = "Tor: bootstrapping. Browser traffic is waiting for Tor."
+            }
+            return
+        }
+
+        val candidate = requestedUrl ?: queuedUrl ?: currentUrl
+        val destination = candidate?.takeUnless(::isOnionUrl)
+        pendingTorNavigation = destination
+        webView.pauseTimers()
+        webView.stopLoading()
+        webView.loadUrl("about:blank")
+        if (!torProxyApplied && !torProxyConfiguring) {
+            torModeEnabled = false
+            getPreferences(MODE_PRIVATE).edit().putBoolean(TOR_MODE_KEY, false).apply()
+            setTorSwitchChecked(false)
+            pendingTorNavigation = null
+            webView.resumeTimers()
+            destination?.let(::navigateTo)
+            return
+        }
+        torStatus.text = "Disabling Tor routing…"
+        ProxyController.getInstance().clearProxyOverride(mainThreadExecutor) {
+            if (requestId != torProxyRequestId || isFinishing || isDestroyed) return@clearProxyOverride
+            torProxyApplied = false
+            torProxyConfiguring = false
+            torModeEnabled = false
+            getPreferences(MODE_PRIVATE).edit().putBoolean(TOR_MODE_KEY, false).apply()
+            setTorSwitchChecked(false)
+            torStatus.text = if (torBootstrapped) "Tor: connected; browser routing is off."
+            else "Tor: bootstrapping; browser routing is off."
+            val url = pendingTorNavigation
+            pendingTorNavigation = null
+            webView.resumeTimers()
+            if (url != null) navigateTo(url)
+        }
+    }
+
+    private fun applyTorProxy(requestId: Long = torProxyRequestId) {
+        if (!torModeEnabled || torProxyApplied || torProxyConfiguring) return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            torStatus.text = "This Android WebView does not support Tor proxy routing."
+            return
+        }
+        val socksPort = torService?.socksPort ?: 0
+        if (!torBootstrapped || socksPort !in 1..65535) {
+            torStatus.text = "Tor: bootstrapping. Browser traffic is waiting for Tor."
+            return
+        }
+
+        val proxyConfig = ProxyConfig.Builder()
+            .addProxyRule("socks5://127.0.0.1:$socksPort")
+            .build()
+        torProxyConfiguring = true
+        try {
+            ProxyController.getInstance().setProxyOverride(proxyConfig, mainThreadExecutor) {
+                torProxyConfiguring = false
+                if (requestId != torProxyRequestId || !torModeEnabled ||
+                    isFinishing || isDestroyed
+                ) {
+                    ProxyController.getInstance().clearProxyOverride(mainThreadExecutor) {
+                        torProxyApplied = false
+                    }
+                    return@setProxyOverride
+                }
+                torProxyApplied = true
+                torStatus.text = "Tor: connected. Browser traffic is routed through Tor."
+                continueTorNavigation()
+            }
+        } catch (error: IllegalArgumentException) {
+            torProxyConfiguring = false
+            torStatus.text = "Could not configure Tor routing: ${error.message}"
+        } catch (error: UnsupportedOperationException) {
+            torProxyConfiguring = false
+            torStatus.text = "This Android WebView does not support Tor proxy routing."
+        }
+    }
+
+    private fun continueTorNavigation() {
+        webView.resumeTimers()
+        val target = pendingTorNavigation
+        if (target != null) {
+            pendingTorNavigation = null
+            navigateTo(target)
+            return
+        }
+        val savedState = pendingRestoredState
+        pendingRestoredState = null
+        if (savedState != null) {
+            restoreWebViewState(savedState)
+        }
+    }
+
+    private fun setTorSwitchChecked(checked: Boolean) {
+        suppressTorSwitchListener = true
+        torModeSwitch.isChecked = checked
+        suppressTorSwitchListener = false
+    }
+
+    private fun isOnionHost(host: String?): Boolean =
+        host?.trimEnd('.')?.lowercase(Locale.ROOT)?.endsWith(".onion") == true
+
+    private fun isOnionUrl(url: String?): Boolean =
+        url?.let { isOnionHost(Uri.parse(it).host) } == true
+
+    private fun navigateHistory(offset: Int) {
+        val history = webView.copyBackForwardList()
+        val targetIndex = history.currentIndex + offset
+        val targetUrl = history.getItemAtIndex(targetIndex)?.url ?: return
+        if (isOnionUrl(targetUrl) && !torModeEnabled) {
+            setTorModeEnabled(true, targetUrl)
+            return
+        }
+        if (torModeEnabled && !torProxyApplied) {
+            pendingTorNavigation = targetUrl
+            return
+        }
+        if (offset < 0 && webView.canGoBack()) {
+            webView.goBack()
+        } else if (offset > 0 && webView.canGoForward()) {
+            webView.goForward()
         }
     }
 
@@ -375,6 +719,15 @@ class MainActivity : Activity() {
             status.text = "Enter a valid webpage URL beginning with http:// or https://."
             return
         }
+        if (isOnionHost(uri.host) && !torModeEnabled) {
+            setTorModeEnabled(true, url)
+            return
+        }
+        if (torModeEnabled && !torProxyApplied) {
+            pendingTorNavigation = url
+            torStatus.text = "Tor is connecting. Waiting to load this page safely…"
+            return
+        }
         if (scheme == "http" && !isInsecureOriginConfirmed(uri)) {
             confirmInsecureNavigation(url) { navigateTo(url) }
             return
@@ -383,6 +736,16 @@ class MainActivity : Activity() {
     }
 
     private fun navigateTo(url: String) {
+        val uri = Uri.parse(url)
+        if (isOnionHost(uri.host) && !torModeEnabled) {
+            setTorModeEnabled(true, url)
+            return
+        }
+        if (torModeEnabled && !torProxyApplied) {
+            pendingTorNavigation = url
+            torStatus.text = "Tor is connecting. Waiting to load this page safely…"
+            return
+        }
         pageLoadError = null
         resetMediaForNavigation(null)
         status.text = "Loading webpage…"
@@ -448,9 +811,10 @@ class MainActivity : Activity() {
     }
 
     private fun updateNavigationButtons() {
-        backButton.isEnabled = webView.canGoBack()
-        forwardButton.isEnabled = webView.canGoForward()
-        reloadButton.isEnabled = webView.url != null
+        val routingReady = !torModeEnabled || torProxyApplied
+        backButton.isEnabled = routingReady && webView.canGoBack()
+        forwardButton.isEnabled = routingReady && webView.canGoForward()
+        reloadButton.isEnabled = routingReady && webView.url != null
     }
 
     private fun captureSystemUiState() {
@@ -530,8 +894,10 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         if (customView != null) {
             hideCustomView()
+        } else if (torModeEnabled && !torProxyApplied) {
+            torStatus.text = "Waiting for Tor before navigating."
         } else if (webView.canGoBack()) {
-            webView.goBack()
+            navigateHistory(-1)
         } else {
             super.onBackPressed()
         }
@@ -550,10 +916,19 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         webView.saveState(outState)
+        pendingTorNavigation?.let { outState.putString(PENDING_TOR_NAVIGATION_KEY, it) }
+        pendingDownload?.let { item ->
+            outState.putString(PENDING_DOWNLOAD_URL_KEY, item.url)
+            outState.putString(PENDING_DOWNLOAD_MIME_KEY, item.mimeType)
+            outState.putString(PENDING_DOWNLOAD_TITLE_KEY, item.title)
+            outState.putString(PENDING_DOWNLOAD_PAGE_KEY, item.pageUrl)
+            outState.putString(PENDING_DOWNLOAD_AGENT_KEY, item.userAgent)
+        }
         super.onSaveInstanceState(outState)
     }
 
     override fun onPause() {
+        webView.removeCallbacks(playbackPollRunnable)
         webView.onPause()
         cookieFlushExecutor.execute { CookieManager.getInstance().flush() }
         super.onPause()
@@ -562,11 +937,30 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         webView.onResume()
+        if (webView.url != null && webView.url != "about:blank" &&
+            !isFinishing && !isDestroyed
+        ) {
+            webView.postDelayed(playbackPollRunnable, PLAYBACK_POLL_INTERVAL_MS)
+        }
     }
 
     override fun onDestroy() {
+        webView.removeCallbacks(playbackPollRunnable)
+        if (::downloadManager.isInitialized) downloadManager.shutdown()
         if (customView != null) hideCustomView()
         webView.stopLoading()
+        torProxyRequestId += 1
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            ProxyController.getInstance().clearProxyOverride(mainThreadExecutor) {}
+        }
+        if (torStatusReceiverRegistered) {
+            unregisterReceiver(torStatusReceiver)
+            torStatusReceiverRegistered = false
+        }
+        if (torServiceBound) {
+            unbindService(torServiceConnection)
+            torServiceBound = false
+        }
         webView.destroy()
         super.onDestroy()
     }
@@ -683,33 +1077,49 @@ class MainActivity : Activity() {
         val extension = uri.lastPathSegment
             ?.substringAfterLast('.', "")
             ?.lowercase(Locale.ROOT)
-        if (extension == "m3u8" || extension == "mpd") {
-            status.text = "Streaming playlist found. This version supports direct media files only."
+        if (extension == "mpd") {
+            status.text = "DASH playlists are not supported. Direct media and HLS are supported."
             return
-        }
-        val urlExtension = extension?.takeIf {
-            it in AUDIO_EXTENSIONS || it in VIDEO_EXTENSIONS
         }
         val normalizedMimeType = detectedMimeType
             ?.substringBefore(';')
             ?.lowercase(Locale.ROOT)
             ?.takeIf { it.startsWith("audio/") || it.startsWith("video/") }
-        val mimeExtension = normalizedMimeType?.let {
-            MimeTypeMap.getSingleton().getExtensionFromMimeType(it)?.lowercase(Locale.ROOT)
-        }
-        val safeExtension = urlExtension ?: mimeExtension?.takeIf {
-            it in AUDIO_EXTENSIONS || it in VIDEO_EXTENSIONS
-        }
-        val mimeType = safeExtension?.let {
-            MimeTypeMap.getSingleton().getMimeTypeFromExtension(it)
-        } ?: normalizedMimeType
-        val filename = "TTS-${System.currentTimeMillis()}.${safeExtension ?: "bin"}"
-        val title = if (safeExtension != null && safeExtension in AUDIO_EXTENSIONS) {
+        val isAudio = normalizedMimeType?.startsWith("audio/") == true ||
+            extension?.let { it in AUDIO_EXTENSIONS } == true
+        val title = if (isAudio) {
             "Audio download"
+        } else if (extension == "m3u8" ||
+            normalizedMimeType?.contains("mpegurl") == true
+        ) {
+            "HLS video download"
         } else {
-            "Media download"
+            "Video download"
         }
-        val item = PendingDownload(url, filename, mimeType, title)
+        requestDownload(
+            PendingDownload(
+                url = url,
+                mimeType = normalizedMimeType,
+                title = title,
+                pageUrl = webView.url,
+                userAgent = webView.settings.userAgentString
+            )
+        )
+    }
+
+    private fun requestDownload(item: PendingDownload) {
+        val uri = Uri.parse(item.url)
+        val routeThroughTor = torModeEnabled || isOnionHost(uri.host)
+        val socksPort = if (routeThroughTor) torService?.socksPort else null
+        if (routeThroughTor && (
+                !torBootstrapped || socksPort == null || socksPort !in 1..65535
+            )
+        ) {
+            val message = "Tor is not ready; this media will not be sent over a direct connection."
+            status.text = message
+            downloadSummary.text = message
+            return
+        }
 
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
             checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
@@ -731,46 +1141,190 @@ class MainActivity : Activity() {
     }
 
     private fun enqueueDownload(item: PendingDownload) {
-        try {
-            val request = DownloadManager.Request(Uri.parse(item.url))
-                .setTitle(item.title)
-                .setDescription("Downloading accessible media")
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, item.filename)
-            item.mimeType?.let { request.setMimeType(it) }
+        val uri = Uri.parse(item.url)
+        val routeThroughTor = torModeEnabled || isOnionHost(uri.host)
+        val socksPort = if (routeThroughTor) torService?.socksPort else null
+        val request = MediaDownloadManager.Request(
+            url = item.url,
+            title = item.title,
+            mimeType = item.mimeType,
+            pageUrl = item.pageUrl,
+            userAgent = item.userAgent,
+            routeThroughTor = routeThroughTor,
+            torSocksPort = socksPort
+        )
+        downloadManager.enqueue(request)
+        status.text = "Media download started."
+    }
 
-            CookieManager.getInstance().getCookie(item.url)
-                ?.takeIf { it.isNotBlank() }
-                ?.let { request.addRequestHeader("Cookie", it) }
-            buildRefererHeader(webView.url, item.url)?.let {
-                request.addRequestHeader("Referer", it)
+    private fun updateDownloadUi(update: MediaDownloadManager.Update) {
+        if (isFinishing || isDestroyed) return
+        var row = downloadRowViews[update.id]
+        if (row == null) {
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 6, 0, 6)
             }
-
-            (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
-            status.text = "Download queued. Check Android notifications."
-        } catch (error: SecurityException) {
-            status.text = "Download failed because Android denied storage or network access."
-        } catch (error: IllegalArgumentException) {
-            status.text = "Download failed: ${error.message ?: "invalid media request"}"
+            val details = TextView(this).apply {
+                setTextColor(Color.WHITE)
+                textSize = 12f
+            }
+            val progress = ProgressBar(
+                this,
+                null,
+                android.R.attr.progressBarStyleHorizontal
+            ).apply {
+                max = 100
+            }
+            val cancel = Button(this).apply {
+                text = "Cancel"
+                setOnClickListener { downloadManager.cancel(update.id) }
+            }
+            container.addView(details)
+            container.addView(progress)
+            container.addView(cancel)
+            downloadRows.addView(container)
+            row = DownloadRowView(container, details, progress, cancel)
+            downloadRowViews[update.id] = row
+        }
+        row.details.text = "${update.title}: ${update.message}"
+        row.finished = update.finished
+        row.cancel.visibility = if (update.finished) View.GONE else View.VISIBLE
+        row.progress.isIndeterminate = update.progress == null
+        if (update.progress != null) row.progress.progress = update.progress
+        downloadSummary.text = "${update.title}: ${update.message}"
+        downloadScroll.visibility = View.VISIBLE
+        val activeDownloads = downloadRowViews.values.count { !it.finished }
+        downloadToggle.text = if (activeDownloads == 0) {
+            "Downloads"
+        } else {
+            "Downloads ($activeDownloads active)"
+        }
+        while (downloadRowViews.size > MAX_DOWNLOAD_ROWS) {
+            val oldestFinished = downloadRowViews.entries.firstOrNull { it.value.finished }
+                ?: break
+            downloadRows.removeView(oldestFinished.value.row)
+            downloadRowViews.remove(oldestFinished.key)
         }
     }
 
-    private fun buildRefererHeader(pageUrl: String?, mediaUrl: String): String? {
-        val page = pageUrl?.let(Uri::parse) ?: return null
-        val media = Uri.parse(mediaUrl)
-        val pageScheme = page.scheme?.lowercase(Locale.ROOT) ?: return null
-        val mediaScheme = media.scheme?.lowercase(Locale.ROOT) ?: return null
-        if (pageScheme !in HTTP_SCHEMES || mediaScheme !in HTTP_SCHEMES) return null
-        if (pageScheme == "https" && mediaScheme == "http") return null
+    private fun installPlaybackMonitor() {
+        webView.removeCallbacks(playbackPollRunnable)
+        val script = """
+            (function() {
+              const key = '$playbackObserverKey';
+              if (window[key]) return;
+              const queue = [];
+              const seen = new Set();
+              const hasSeen = seen.has.bind(seen);
+              const addSeen = seen.add.bind(seen);
+              const drainQueue = queue.splice.bind(queue);
+              let lastGestureAt = 0;
+              let lastGestureTarget = null;
+              const adMarker = /(^|[\W_])(ad|ads|advert|advertisement|preroll|pre-roll|sponsored)([\W_]|$)/i;
+              const rememberGesture = event => {
+                if (!event.isTrusted) return;
+                lastGestureAt = Date.now();
+                lastGestureTarget = event.target instanceof Element ? event.target : null;
+              };
+              const isAdMarked = (video, mediaUrl) => {
+                if (/(?:[?&](?:ad|ads|advert|preroll)=|\/(?:ads?|advert|preroll)(?:\/|[-_.]))/i.test(mediaUrl)) {
+                  return true;
+                }
+                let element = video;
+                for (let depth = 0; element && depth < 6; depth++, element = element.parentElement) {
+                  if (element.hasAttribute('data-ad') || element.hasAttribute('data-advertisement')) {
+                    return true;
+                  }
+                  const labels = [
+                    element.id,
+                    typeof element.className === 'string' ? element.className : '',
+                    element.getAttribute('role') || '',
+                    element.getAttribute('aria-label') || '',
+                    element.getAttribute('title') || ''
+                  ].join(' ');
+                  if (adMarker.test(labels)) return true;
+                }
+                return false;
+              };
+              document.addEventListener('pointerdown', rememberGesture, true);
+              document.addEventListener('touchstart', rememberGesture, true);
+              document.addEventListener('keydown', rememberGesture, true);
+              document.addEventListener('click', rememberGesture, true);
+              const onPlaying = event => {
+                const video = event.target;
+                if (!event.isTrusted || !(video instanceof HTMLVideoElement) ||
+                    video.paused || video.ended || !lastGestureTarget ||
+                    Date.now() - lastGestureAt > 5000) return;
+                const parent = video.parentElement;
+                if (lastGestureTarget && lastGestureTarget !== video &&
+                    !parent?.contains(lastGestureTarget)) return;
+                const source = video.currentSrc || video.src;
+                if (!source || source.startsWith('blob:')) return;
+                try {
+                  const mediaUrl = new URL(source, document.baseURI);
+                  if (!['http:', 'https:'].includes(mediaUrl.protocol) ||
+                      !mediaUrl.hostname || isAdMarked(video, mediaUrl.href)) return;
+                  if (!hasSeen(mediaUrl.href) && queue.length < 10) {
+                    addSeen(mediaUrl.href);
+                    queue.push(Object.freeze({
+                      url: mediaUrl.href,
+                      mimeType: video.getAttribute('type') || ''
+                    }));
+                  }
+                } catch (_) {}
+              };
+              document.addEventListener('playing', onPlaying, true);
+              Object.defineProperty(window, key, {
+                value: Object.freeze({ drain: () => drainQueue(0, queue.length) }),
+                enumerable: false,
+                writable: false,
+                configurable: false
+              });
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(script, null)
+        webView.postDelayed(playbackPollRunnable, PLAYBACK_POLL_INTERVAL_MS)
+    }
 
-        val pageOrigin = originOf(page) ?: return null
-        val mediaOrigin = originOf(media) ?: return null
-        if (pageOrigin == mediaOrigin) {
-            val path = page.encodedPath?.takeIf { it.isNotEmpty() } ?: "/"
-            val query = page.encodedQuery?.let { "?$it" } ?: ""
-            return "$pageOrigin${path.removePrefix("/")}$query"
+    private fun pollPlaybackQueue() {
+        if (isFinishing || isDestroyed || webView.url.isNullOrBlank()) return
+        val generation = pageGeneration
+        val pageUrl = webView.url
+        val observerKey = playbackObserverKey
+        webView.evaluateJavascript(
+            "window['$observerKey'] ? window['$observerKey'].drain() : [];"
+        ) { result ->
+            if (isFinishing || isDestroyed || generation != pageGeneration ||
+                pageUrl != webView.url
+            ) {
+                return@evaluateJavascript
+            }
+            try {
+                if (!result.isNullOrBlank() && result != "null") {
+                    val entries = JSONArray(result)
+                    for (index in 0 until entries.length()) {
+                        val entry = entries.optJSONObject(index) ?: continue
+                        val url = entry.optString("url")
+                        if (url.isNotBlank()) {
+                            val mimeType = entry.optString("mimeType")
+                                .takeIf { it.isNotBlank() }
+                            startAutomaticDownload(url, mimeType)
+                        }
+                    }
+                }
+            } catch (_: JSONException) {
+                status.text = "Could not read the video playback event."
+            } finally {
+                webView.postDelayed(playbackPollRunnable, PLAYBACK_POLL_INTERVAL_MS)
+            }
         }
-        return pageOrigin
+    }
+
+    private fun startAutomaticDownload(url: String, mimeType: String?) {
+        val key = url.substringBefore('#')
+        if (!automaticDownloadUrls.add(key)) return
+        download(url, mimeType)
     }
 
     private fun originOf(uri: Uri): String? {
@@ -801,21 +1355,38 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun restorePendingDownload(state: Bundle): PendingDownload? {
+        val url = state.getString(PENDING_DOWNLOAD_URL_KEY) ?: return null
+        return PendingDownload(
+            url = url,
+            mimeType = state.getString(PENDING_DOWNLOAD_MIME_KEY),
+            title = state.getString(PENDING_DOWNLOAD_TITLE_KEY) ?: "Media download",
+            pageUrl = state.getString(PENDING_DOWNLOAD_PAGE_KEY),
+            userAgent = state.getString(PENDING_DOWNLOAD_AGENT_KEY)
+                ?: webView.settings.userAgentString
+        )
+    }
+
     companion object {
         private const val WRITE_STORAGE_PERMISSION_REQUEST = 1001
         private const val THIRD_PARTY_COOKIES_KEY = "allow_third_party_cookies"
+        private const val TOR_MODE_KEY = "route_browser_through_tor"
+        private const val PENDING_TOR_NAVIGATION_KEY = "pending_tor_navigation"
+        private const val PENDING_DOWNLOAD_URL_KEY = "pending_download_url"
+        private const val PENDING_DOWNLOAD_MIME_KEY = "pending_download_mime"
+        private const val PENDING_DOWNLOAD_TITLE_KEY = "pending_download_title"
+        private const val PENDING_DOWNLOAD_PAGE_KEY = "pending_download_page"
+        private const val PENDING_DOWNLOAD_AGENT_KEY = "pending_download_agent"
+        private const val PLAYBACK_POLL_INTERVAL_MS = 750L
+        private const val MAX_DOWNLOAD_ROWS = 8
         private const val MAX_MEDIA_SOURCES = 50
         private const val MAX_MEDIA_URL_LENGTH = 4096
         private const val SPA_INSPECTION_DELAY_MS = 250L
         private val cookieFlushExecutor = Executors.newSingleThreadExecutor { task ->
             Thread(task, "TTS-CookieFlush").apply { isDaemon = true }
         }
-        private val HTTP_SCHEMES = setOf("http", "https")
         private val AUDIO_EXTENSIONS = setOf(
             "mp3", "m4a", "aac", "oga", "ogg", "opus", "wav", "flac"
-        )
-        private val VIDEO_EXTENSIONS = setOf(
-            "mp4", "m4v", "mov", "webm", "mkv", "ogv", "3gp", "ts"
         )
     }
 }

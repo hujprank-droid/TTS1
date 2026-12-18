@@ -23,3 +23,12 @@ android {
         versionName = "1.0"
     }
 }
+
+dependencies {
+    implementation("androidx.webkit:webkit:1.12.1")
+    implementation("info.guardianproject:tor-android:0.4.9.18.1")
+    implementation("androidx.media3:media3-transformer:1.6.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.6.1")
+    implementation("androidx.media3:media3-datasource-okhttp:1.6.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+}
