@@ -1,12 +1,13 @@
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
 android {
     namespace = "com.example.torvideodownloader"
     compileSdk = 35
 
-    // Keep Java and Kotlin bytecode targets aligned.
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -15,6 +16,7 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
     defaultConfig {
         applicationId = "com.example.torvideodownloader"
         minSdk = 26
@@ -25,7 +27,7 @@ android {
 }
 
 dependencies {
-    implementation("androidx.webkit:webkit:1.12.1")
+    implementation("androidx.webkit:webkit:1.14.0")
     implementation("info.guardianproject:tor-android:0.4.8.18")
     implementation("androidx.media3:media3-transformer:1.6.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.6.1")
